@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🚴 Bike Ride Tracker (OSM)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap" rel="stylesheet">
+    
+    <!-- 1. LEAFLET CSS & JS (Keyless alternative) -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+    <style>
+        /* Apply Inter font and make the body fill the viewport */
+        body {
+            font-family: 'Inter', sans-serif;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            height: 100vh;
+        }
+        /* The map container fills the entire screen */
+        #map {
+            height: 100%;
+            width: 100%;
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+        
+        /* Custom styles for the data overlay container (layout only) */
+        .data-overlay {
+            position: absolute;
+            top: 1rem;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            text-align: center;
+        }
+        
+        /* Styles for the labels (plain CSS) */
+        .data-label {
+            font-weight: 400;
+            font-size: 0.875rem; /* Small font size for labels */
+            color: #ccc;
+        }
+        .data-value {
+            font-weight: 700;
+            font-size: 1.5rem; /* Large font size for values */
+            display: block;
+            margin-top: 4px;
+        }
+
+        /* 2. CUSTOM LEAFLET MARKER STYLING FOR DIRECTION */
+        .bike-marker-icon {
+            /* This is the base of the marker icon */
+            background-color: transparent;
+            width: 20px;
+            height: 20px;
+            position: relative;
+            /* Ensures rotation happens smoothly around the center */
+            transform-origin: 50% 50%;
+            transition: transform 0.3s ease-out; /* Smooth rotation */
+        }
+        .bike-marker-icon::before {
+            /* Inner Arrow Head (The red triangle pointing up/North) */
+            content: '';
+            position: absolute;
+            top: -12px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 0;
+            height: 0;
+            border-left: 7px solid transparent;
+            border-right: 7px solid transparent;
+            border-bottom: 12px solid #EF4444; /* Red color */
+        }
+        .bike-marker-icon::after {
+            /* Outer circle (The white background for the arrow) */
+            content: '';
+            position: absolute;
+            top: 1px;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background-color: white;
+            border: 2px solid #EF4444;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="map"></div>
+
+    <div class="data-overlay">
+        <!-- Flex container for the three individual stat boxes. -->
+        <div class="flex justify-center space-x-3 text-white shadow-2xl">
+            
+            <!-- Speed Box - 85% opaque -->
+            <div class="bg-gray-900/85 p-4 rounded-xl shadow-xl w-32 flex flex-col items-center justify-center">
+                <span class="data-label">SPEED</span>
+                <span id="speed-display" class="data-value text-green-400">0.0</span>
+                <span class="text-xs text-green-400">MPH</span>
+            </div>
+            
+            <!-- Heading Box - 85% opaque -->
+            <div class="bg-gray-900/85 p-4 rounded-xl shadow-xl w-32 flex flex-col items-center justify-center">
+                <span class="data-label">HEADING</span>
+                <span id="heading-display" class="data-value text-blue-400">N/A</span>
+                <span class="text-xs text-blue-400">DEG</span>
+            </div>
+            
+            <!-- Distance Box - 85% opaque -->
+            <div class="bg-gray-900/85 p-4 rounded-xl shadow-xl w-32 flex flex-col items-center justify-center">
+                <span class="data-label">DISTANCE</span>
+                <span id="distance-display" class="data-value text-yellow-400">0.00</span>
+                <span class="text-xs text-yellow-400">MILES</span>
+            </div>
+
+        </div>
+        
+        <!-- NEW CONTROL BUTTONS -->
+        <div class="flex justify-center mt-3 space-x-4">
+            <button id="start-btn" onclick="startTracking()" class="px-4 py-2 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl shadow-lg transition duration-150 active:scale-95">START</button>
+            <button id="stop-btn" onclick="stopTracking()" class="px-4 py-2 bg-yellow-600 hover:bg-yellow-700 text-white font-bold rounded-xl shadow-lg transition duration-150 active:scale-95" disabled>STOP</button>
+            <button id="reset-btn" onclick="resetTracking()" class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl shadow-lg transition duration-150 active:scale-95">RESET</button>
+        </div>
+
+        <!-- Wake lock status - 85% opaque -->
+        <p id="wake-lock-status" class="mt-3 p-1 rounded-lg bg-gray-900/85 text-xs text-yellow-300">Awaiting user start...</p>
+    </div>
+
+    <!-- Our application logic -->
+    <script>
+        let map;
+        let marker;
+        let watchId = null; 
+        let wakeLockSentinel = null; 
+        
+        let pathPolyline;       
+        let totalDistanceMi = 0; 
+        let lastPosition = null; 
+        
+        let startBtn, stopBtn, resetBtn;
+
+        // Helper to consistently format distance display
+        function updateDistanceDisplay() {
+            document.getElementById('distance-display').textContent = totalDistanceMi.toFixed(2);
+        }
+
+        // --- Map Initialization (Called when the page loads) ---
+        function initMap() {
+            // Get button references
+            startBtn = document.getElementById('start-btn');
+            stopBtn = document.getElementById('stop-btn');
+            resetBtn = document.getElementById('reset-btn');
+
+            // Default starting position (e.g., San Francisco)
+            const initialPos = [37.7749, -122.4194]; 
+
+            // Initialize Leaflet Map
+            map = L.map('map', {
+                zoomControl: false, 
+                attributionControl: false,
+                touchZoom: 'center',
+                center: initialPos, 
+                zoom: 17 // Deep zoom for street-level view
+            });
+
+            // Add OpenStreetMap tiles layer
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19
+            }).addTo(map);
+
+            // Initialize the Polyline
+            pathPolyline = L.polyline([], {
+                color: '#FF0000', // Bright Red for the path
+                weight: 5,
+                opacity: 0.8
+            }).addTo(map);
+
+            // Define the custom Leaflet Icon
+            const bikeIcon = L.divIcon({
+                className: 'bike-marker-icon',
+                iconSize: [30, 30],
+                iconAnchor: [15, 15]
+            });
+
+            // Create a Leaflet Marker
+            marker = L.marker(initialPos, {
+                icon: bikeIcon,
+                options: { pane: 'markerPane' }
+            }).addTo(map);
+
+            // Set initial UI status
+            document.getElementById('wake-lock-status').textContent = "Press START to begin tracking.";
+            updateDistanceDisplay();
+        }
+
+        // --- START TRACKING FUNCTION ---
+        window.startTracking = function() {
+            if (watchId !== null) return; // Already tracking
+
+            // UI Update
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            resetBtn.disabled = true;
+
+            // Tracking Setup
+            if (!navigator.geolocation) {
+                document.getElementById('heading-display').textContent = "Geolocation is not supported by your browser.";
+                return;
+            }
+
+            const options = {
+                enableHighAccuracy: true,
+                maximumAge: 5000, 
+                timeout: 15000 
+            };
+
+            // Start geolocation watch and request wake lock
+            watchId = navigator.geolocation.watchPosition(
+                onPositionUpdate, 
+                onPositionError,  
+                options
+            );
+            requestWakeLock();
+        }
+
+
+        // --- STOP TRACKING FUNCTION ---
+        window.stopTracking = function() {
+            // Clear Geolocation Watch
+            if (watchId) {
+                navigator.geolocation.clearWatch(watchId);
+                watchId = null; 
+                console.log("Geolocation tracking stopped.");
+            }
+            
+            // Release Wake Lock
+            if (wakeLockSentinel) {
+                wakeLockSentinel.release();
+                wakeLockSentinel = null;
+            }
+            
+            // UI Update
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            resetBtn.disabled = false;
+            document.getElementById('wake-lock-status').textContent = "Tracking STOPPED. Press START to resume or RESET.";
+        }
+
+
+        // --- RESET TRACKING FUNCTION ---
+        window.resetTracking = function() {
+            // Stop any active tracking first
+            stopTracking(); 
+
+            // Reset distance, path, and position memory
+            totalDistanceMi = 0;
+            lastPosition = null;
+            pathPolyline.setLatLngs([]); // Clear the line from the map
+
+            // UI Update
+            updateDistanceDisplay();
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            resetBtn.disabled = false;
+            document.getElementById('wake-lock-status').textContent = "Trip data RESET. Press START to begin a new ride.";
+        }
+
+
+        // --- POSITION UPDATE HANDLER ---
+        function onPositionUpdate(position) {
+            const coords = position.coords;
+            const currentLatLng = L.latLng(coords.latitude, coords.longitude); 
+
+            // Only track distance and path if tracking is explicitly active
+            if (watchId !== null) { 
+                if (lastPosition) {
+                    const segmentDistanceMeters = currentLatLng.distanceTo(lastPosition);
+                    const segmentDistanceMiles = segmentDistanceMeters * 0.000621371;
+                    
+                    totalDistanceMi += segmentDistanceMiles;
+                    pathPolyline.addLatLng(currentLatLng);
+                    updateDistanceDisplay();
+                }
+                lastPosition = currentLatLng; 
+            }
+            
+            // Marker and Map updates happen regardless of watchId status (to always show current location)
+            marker.setLatLng(currentLatLng); 
+            map.panTo(currentLatLng);      
+
+            // Speed
+            let speedMph = 0.0;
+            if (coords.speed !== null && coords.speed >= 0) {
+                speedMph = (coords.speed * 2.23694);
+            }
+            document.getElementById('speed-display').textContent = speedMph.toFixed(1);
+
+            // Heading/Compass
+            let headingDisplay = 'N/A';
+            if (coords.heading !== null && coords.heading >= 0) {
+                headingDisplay = Math.round(coords.heading);
+                const iconElement = marker.getElement();
+                if (iconElement) {
+                    iconElement.style.transform = `translate3d(0px, 0px, 0) rotate(${coords.heading}deg)`;
+                }
+            }
+            document.getElementById('heading-display').textContent = headingDisplay;
+        }
+
+        // --- POSITION ERROR HANDLER ---
+        function onPositionError(error) {
+            // Stop tracking on critical errors (e.g., permission denied)
+            if (error.code === error.PERMISSION_DENIED) {
+                 window.stopTracking(); // Use stopTracking to update UI state
+            }
+
+            let message;
+            switch (error.code) {
+                case error.PERMISSION_DENIED:
+                    message = "Permission Denied: Tracking Halted.";
+                    break;
+                case error.POSITION_UNAVAILABLE:
+                    message = "Position Unavailable: GPS Signal Lost.";
+                    break;
+                case error.TIMEOUT:
+                    message = "Timeout: Failed to get location.";
+                    break;
+                default:
+                    message = "Unknown Error.";
+                    break;
+            }
+            console.error(`Geolocation Error: ${message}`);
+            document.getElementById('heading-display').textContent = message; 
+        }
+
+        // --- WAKE LOCK HANDLER ---
+        async function requestWakeLock() {
+            const statusElem = document.getElementById('wake-lock-status');
+            if (!('wakeLock' in navigator)) {
+                statusElem.textContent = "Wake Lock not supported by this browser. Screen may dim.";
+                return;
+            }
+
+            try {
+                wakeLockSentinel = await navigator.wakeLock.request('screen');
+                statusElem.textContent = "Screen lock ACTIVE 🎉 (Will not turn off)";
+                statusElem.classList.remove('text-yellow-300', 'text-red-300');
+                statusElem.classList.add('text-green-300');
+                
+                // Add event listeners for reacquiring the lock
+                wakeLockSentinel.addEventListener('release', () => {
+                    statusElem.textContent = "Screen lock released externally. Attempting to reacquire...";
+                    wakeLockSentinel = null; 
+                });
+
+                document.addEventListener('visibilitychange', () => {
+                    if (wakeLockSentinel === null && document.visibilityState === 'visible' && watchId !== null) {
+                        requestWakeLock();
+                    }
+                });
+                
+            } catch (err) {
+                statusElem.textContent = `Screen lock FAILED: ${err.name}. Tracking will continue.`;
+                statusElem.classList.remove('text-yellow-300', 'text-green-300');
+                statusElem.classList.add('text-red-300');
+            }
+        }
+
+        // Initialize the map once all scripts are loaded
+        window.onload = initMap;
+    </script>
+
+</body>
+</html>
